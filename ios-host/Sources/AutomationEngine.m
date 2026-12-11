@@ -12,6 +12,7 @@
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *loadedFrameworks;
 @property (nonatomic, strong, nullable) id daemonSession;
 @property (nonatomic, strong, nullable) id axClient;
+@property (nonatomic, strong, nullable) id eventSynthesizer;
 @end
 
 @implementation AutomationEngine
@@ -38,7 +39,6 @@
 
 - (nullable NSString *)detectDDIRoot {
     NSFileManager *fm = [NSFileManager defaultManager];
-    // iOS 17+ Personalized DDI 挂载在 /System/Developer，iOS 15-16 挂载在 /Developer
     NSArray<NSString *> *candidates = @[
         @"/System/Developer",
         @"/Developer"
@@ -60,7 +60,7 @@
 - (BOOL)loadDDIFrameworks {
     NSString *root = [self detectDDIRoot];
     if (!root) {
-        self.lastErrorMessage = @"未检测到 DeveloperDiskImage，请先在 Windows 运行 activate.py 挂载 DDI";
+        self.lastErrorMessage = @"未检测到 DeveloperDiskImage，请先在 Windows 运行激活工具挂载 DDI";
         return NO;
     }
 
@@ -103,13 +103,70 @@
         @"XCSynthesizedEventRecord",
         @"XCPointerEventPath",
         @"XCUIScreen",
-        @"XCUIDevice"
+        @"XCUIDevice",
+        @"XCUIApplication",
+        @"XCAccessibilityElement"
     ];
     NSMutableDictionary<NSString *, NSNumber *> *result = [NSMutableDictionary dictionary];
     for (NSString *name in classNames) {
         result[name] = @(NSClassFromString(name) != Nil);
     }
     return result;
+}
+
+- (NSArray<NSString *> *)methodsForClassName:(NSString *)className {
+    Class cls = NSClassFromString(className);
+    if (!cls) return @[];
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+
+    unsigned int classCount = 0;
+    Method *classMethods = class_copyMethodList(object_getClass(cls), &classCount);
+    for (unsigned int i = 0; i < classCount; i++) {
+        NSString *s = NSStringFromSelector(method_getName(classMethods[i]));
+        [list addObject:[@"+" stringByAppendingString:s]];
+    }
+    if (classMethods) free(classMethods);
+
+    unsigned int instCount = 0;
+    Method *instMethods = class_copyMethodList(cls, &instCount);
+    for (unsigned int i = 0; i < instCount; i++) {
+        NSString *s = NSStringFromSelector(method_getName(instMethods[i]));
+        [list addObject:[@"-" stringByAppendingString:s]];
+    }
+    if (instMethods) free(instMethods);
+    return list;
+}
+
+- (NSDictionary<NSString *, NSArray<NSString *> *> *)inspectRuntimeMethods {
+    NSArray<NSString *> *targets = @[
+        @"XCTRunnerDaemonSession",
+        @"XCAXClient_iOS",
+        @"XCUIDevice",
+        @"XCUIScreen"
+    ];
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *out = [NSMutableDictionary dictionary];
+    for (NSString *name in targets) {
+        NSArray<NSString *> *all = [self methodsForClassName:name];
+        NSMutableArray<NSString *> *filtered = [NSMutableArray array];
+        for (NSString *m in all) {
+            NSString *low = m.lowercaseString;
+            if ([low containsString:@"ax"] ||
+                [low containsString:@"access"] ||
+                [low containsString:@"snap"] ||
+                [low containsString:@"app"] ||
+                [low containsString:@"screen"] ||
+                [low containsString:@"synth"] ||
+                [low containsString:@"event"] ||
+                [low containsString:@"auto"] ||
+                [low containsString:@"shared"] ||
+                [low containsString:@"type"] ||
+                [low containsString:@"element"]) {
+                [filtered addObject:m];
+            }
+        }
+        out[name] = filtered;
+    }
+    return out;
 }
 
 - (NSDictionary<NSString *, id> *)probeStatus {
@@ -119,6 +176,9 @@
         @"ddi_mounted": @(self.ddiMounted),
         @"ddi_root": self.detectedDDIRoot ?: [NSNull null],
         @"automation_active": @(self.automationActive),
+        @"has_daemon_session": @(self.daemonSession != nil),
+        @"has_ax_client": @(self.axClient != nil),
+        @"has_event_synthesizer": @(self.eventSynthesizer != nil),
         @"loaded_frameworks": [self.loadedFrameworks copy],
         @"resolved_classes": [self resolvedRuntimeClasses],
         @"last_error": self.lastErrorMessage ?: [NSNull null],
@@ -128,6 +188,80 @@
         @"height_pt": @(screen.bounds.size.height),
         @"scale": @(screen.scale)
     };
+}
+
+#pragma mark - Multi-Path Client Resolution (iOS 15 ~ iOS 18+)
+
+- (void)resolveAutomationClients {
+    // 1. XCTRunnerDaemonSession
+    if (!self.daemonSession) {
+        Class sessionCls = NSClassFromString(@"XCTRunnerDaemonSession");
+        if (sessionCls) {
+            SEL sharedSel = NSSelectorFromString(@"sharedSession");
+            if ([sessionCls respondsToSelector:sharedSel]) {
+                self.daemonSession = ((id (*)(id, SEL))objc_msgSend)(sessionCls, sharedSel);
+            }
+        }
+    }
+
+    // 2. XCUIDevice.sharedDevice -> accessibilityInterface & eventSynthesizer (iOS 15/16/17/18 主通道)
+    Class devCls = NSClassFromString(@"XCUIDevice");
+    id sharedDev = nil;
+    if (devCls) {
+        SEL sharedDevSel = NSSelectorFromString(@"sharedDevice");
+        if ([devCls respondsToSelector:sharedDevSel]) {
+            sharedDev = ((id (*)(id, SEL))objc_msgSend)(devCls, sharedDevSel);
+        }
+    }
+
+    if (sharedDev) {
+        if (!self.axClient) {
+            SEL axIfaceSel = NSSelectorFromString(@"accessibilityInterface");
+            if ([sharedDev respondsToSelector:axIfaceSel]) {
+                self.axClient = ((id (*)(id, SEL))objc_msgSend)(sharedDev, axIfaceSel);
+            }
+        }
+        if (!self.eventSynthesizer) {
+            SEL synthSel = NSSelectorFromString(@"eventSynthesizer");
+            if ([sharedDev respondsToSelector:synthSel]) {
+                self.eventSynthesizer = ((id (*)(id, SEL))objc_msgSend)(sharedDev, synthSel);
+            }
+        }
+    }
+
+    // 3. 兜底直接实例化 XCAXClient_iOS
+    if (!self.axClient) {
+        Class axCls = NSClassFromString(@"XCAXClient_iOS");
+        if (axCls) {
+            SEL sharedAxSel = NSSelectorFromString(@"sharedClient");
+            if ([axCls respondsToSelector:sharedAxSel]) {
+                self.axClient = ((id (*)(id, SEL))objc_msgSend)(axCls, sharedAxSel);
+            }
+            if (!self.axClient) {
+                @try {
+                    self.axClient = [[axCls alloc] init];
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+            }
+        }
+    }
+
+    // 尝试触发 axClient 加载无障碍（如存在 _loadAccessibility: 或 loadAccessibility:）
+    if (self.axClient) {
+        for (NSString *selName in @[@"_loadAccessibility:", @"loadAccessibility:"]) {
+            SEL loadSel = NSSelectorFromString(selName);
+            if ([self.axClient respondsToSelector:loadSel]) {
+                @try {
+                    NSError *loadErr = nil;
+                    ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(self.axClient, loadSel, &loadErr);
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+                break;
+            }
+        }
+    }
 }
 
 #pragma mark - Automation Mode Activation
@@ -143,42 +277,29 @@
         }
 
         @try {
-            // 1. 获取或初始化 XCTRunnerDaemonSession
-            Class sessionCls = NSClassFromString(@"XCTRunnerDaemonSession");
-            id session = nil;
-            if (sessionCls) {
-                SEL sharedSel = NSSelectorFromString(@"sharedSession");
-                if ([sessionCls respondsToSelector:sharedSel]) {
-                    session = ((id (*)(id, SEL))objc_msgSend)(sessionCls, sharedSel);
-                }
-            }
-            self.daemonSession = session;
-
-            // 2. 获取或初始化 XCAXClient_iOS（无障碍查询与事件通道）
-            Class axCls = NSClassFromString(@"XCAXClient_iOS");
-            if (axCls) {
-                SEL sharedAxSel = NSSelectorFromString(@"sharedClient");
-                if ([axCls respondsToSelector:sharedAxSel]) {
-                    self.axClient = ((id (*)(id, SEL))objc_msgSend)(axCls, sharedAxSel);
-                }
-            }
+            [self resolveAutomationClients];
+            id session = self.daemonSession;
 
             if (!session) {
-                self.lastErrorMessage = @"已加载 DDI 框架，但未找到 XCTRunnerDaemonSession 类";
+                self.lastErrorMessage = @"已加载 DDI 框架，但未找到 XCTRunnerDaemonSession";
                 dispatch_async(dispatch_get_main_queue(), ^{
                     completion(NO, self.lastErrorMessage);
                 });
                 return;
             }
 
-            // 3. 触发系统级 Automation Mode（弹出 XCTest 锁屏密码验证 -> Automation Running）
             SEL enableAsyncSel = NSSelectorFromString(@"enableAutomationModeWithReply:");
             SEL enableSyncSel = NSSelectorFromString(@"enableAutomationModeWithError:");
 
             if ([session respondsToSelector:enableAsyncSel]) {
                 void (^replyBlock)(BOOL, NSError *) = ^(BOOL enabled, NSError * _Nullable err) {
                     self.automationActive = enabled;
-                    self.lastErrorMessage = enabled ? nil : (err.localizedDescription ?: @"Automation Mode 授权被拒绝或超时");
+                    if (enabled) {
+                        [self resolveAutomationClients];
+                        self.lastErrorMessage = nil;
+                    } else {
+                        self.lastErrorMessage = err.localizedDescription ?: @"Automation Mode 授权被拒绝或超时";
+                    }
                     dispatch_async(dispatch_get_main_queue(), ^{
                         completion(enabled, enabled ? @"Automation Running 已激活，可拔掉 USB 线" : self.lastErrorMessage);
                     });
@@ -191,18 +312,22 @@
                 NSError *err = nil;
                 BOOL enabled = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enableSyncSel, &err);
                 self.automationActive = enabled;
-                self.lastErrorMessage = enabled ? nil : (err.localizedDescription ?: @"enableAutomationModeWithError 返回 NO");
+                if (enabled) {
+                    [self resolveAutomationClients];
+                    self.lastErrorMessage = nil;
+                } else {
+                    self.lastErrorMessage = err.localizedDescription ?: @"enableAutomationModeWithError 返回 NO";
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     completion(enabled, enabled ? @"Automation Running 已激活，可拔掉 USB 线" : self.lastErrorMessage);
                 });
                 return;
             }
 
-            // 若当前 iOS 版本 selector 名称变化，返回已探测的可用方法便于定位
-            self.automationActive = (self.axClient != nil);
-            self.lastErrorMessage = @"已建立 DDI 会话，但未匹配到标准 enableAutomationMode selector";
+            self.automationActive = (self.axClient != nil || self.eventSynthesizer != nil);
+            self.lastErrorMessage = self.automationActive ? nil : @"未匹配到 enableAutomationMode selector";
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(self.automationActive, self.lastErrorMessage);
+                completion(self.automationActive, self.automationActive ? @"DDI 会话已就绪" : self.lastErrorMessage);
             });
         } @catch (NSException *exception) {
             self.automationActive = NO;
@@ -214,7 +339,7 @@
     });
 }
 
-#pragma mark - Touch & Gesture Synthesis
+#pragma mark - Touch, Gesture & Keyboard Synthesis
 
 - (void)dispatchEventRecord:(id)eventRecord completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
     if (!eventRecord) {
@@ -222,28 +347,32 @@
         return;
     }
 
-    id target = self.daemonSession ?: self.axClient;
-    if (!target) {
-        completion(NO, @"Agent 未激活，请先调用 /activate");
-        return;
-    }
+    [self resolveAutomationClients];
+    NSArray *candidates = @[
+        self.eventSynthesizer ?: [NSNull null],
+        self.daemonSession ?: [NSNull null],
+        self.axClient ?: [NSNull null]
+    ];
 
     SEL synthSel = NSSelectorFromString(@"synthesizeEvent:completion:");
-    if ([target respondsToSelector:synthSel]) {
-        void (^doneBlock)(NSError * _Nullable) = ^(NSError * _Nullable err) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (err) {
-                    completion(NO, err.localizedDescription);
-                } else {
-                    completion(YES, nil);
-                }
-            });
-        };
-        ((void (*)(id, SEL, id, id))objc_msgSend)(target, synthSel, eventRecord, doneBlock);
-        return;
+    for (id obj in candidates) {
+        if (obj == [NSNull null]) continue;
+        if ([obj respondsToSelector:synthSel]) {
+            void (^doneBlock)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (err) {
+                        completion(NO, err.localizedDescription);
+                    } else {
+                        completion(YES, nil);
+                    }
+                });
+            };
+            ((void (*)(id, SEL, id, id))objc_msgSend)(obj, synthSel, eventRecord, doneBlock);
+            return;
+        }
     }
 
-    completion(NO, @"当前会话对象不支持 synthesizeEvent:completion:");
+    completion(NO, @"未找到支持 synthesizeEvent:completion: 的合成器，请先激活 Agent 模式");
 }
 
 - (nullable id)buildEventRecordWithPath:(id)pointerPath {
@@ -342,7 +471,6 @@
             return;
         }
         path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouchSel, start, 0.0);
-        // 多段缓动插值，模拟真人加减速滑动曲线
         const int steps = 8;
         for (int i = 1; i <= steps; i++) {
             double t = (double)i / (double)steps;
@@ -359,6 +487,32 @@
     }
 }
 
+- (void)typeText:(NSString *)text completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
+    @try {
+        [self resolveAutomationClients];
+        Class pathCls = NSClassFromString(@"XCPointerEventPath");
+        if (pathCls) {
+            SEL initTextSel = NSSelectorFromString(@"initForTextInput");
+            SEL typeStrSel = NSSelectorFromString(@"typeText:atOffset:typingSpeed:shouldRedact:");
+            id path = [pathCls alloc];
+            if ([path respondsToSelector:initTextSel] && [path respondsToSelector:typeStrSel]) {
+                path = ((id (*)(id, SEL))objc_msgSend)(path, initTextSel);
+                ((void (*)(id, SEL, NSString *, double, NSUInteger, BOOL))objc_msgSend)(path, typeStrSel, text, 0.0, 60, NO);
+                id record = [self buildEventRecordWithPath:path];
+                [self dispatchEventRecord:record completion:completion];
+                return;
+            }
+        }
+        // 兜底：写入剪贴板
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [UIPasteboard generalPasteboard].string = text;
+            completion(YES, @"已写入剪贴板（当前系统未暴露 XCPointerEventPath.typeText）");
+        });
+    } @catch (NSException *exception) {
+        completion(NO, exception.reason ?: @"typeText 异常");
+    }
+}
+
 - (void)pressHomeWithCompletion:(void (^)(BOOL success, NSString * _Nullable error))completion {
     @try {
         Class deviceCls = NSClassFromString(@"XCUIDevice");
@@ -368,7 +522,6 @@
             if ([deviceCls respondsToSelector:sharedSel]) {
                 id dev = ((id (*)(id, SEL))objc_msgSend)(deviceCls, sharedSel);
                 if ([dev respondsToSelector:pressSel]) {
-                    // XCUIDeviceButtonHome = 1
                     ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, pressSel, 1);
                     completion(YES, nil);
                     return;
@@ -381,9 +534,12 @@
     }
 }
 
-#pragma mark - Screenshot & Accessibility Query
+#pragma mark - Multi-Path Screenshot (XCUIScreen -> DaemonSession -> AXClient)
 
 - (nullable NSData *)captureScreenPNGData:(NSError * _Nullable * _Nullable)error {
+    [self resolveAutomationClients];
+
+    // 路径 1: XCUIScreen.mainScreen.screenshot.PNGRepresentation
     @try {
         Class screenCls = NSClassFromString(@"XCUIScreen");
         if (screenCls) {
@@ -396,28 +552,55 @@
                     id shot = ((id (*)(id, SEL))objc_msgSend)(mainScreen, shotSel);
                     if ([shot respondsToSelector:pngSel]) {
                         NSData *data = ((NSData * (*)(id, SEL))objc_msgSend)(shot, pngSel);
-                        if (data.length > 0) {
-                            return data;
-                        }
+                        if (data.length > 0) return data;
                     }
                 }
             }
         }
-        if (error) {
-            *error = [NSError errorWithDomain:@"IOSAgentHost"
-                                         code:503
-                                     userInfo:@{NSLocalizedDescriptionKey: @"截屏不可用：请确认已激活 Automation Running"}];
-        }
-        return nil;
-    } @catch (NSException *exception) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"IOSAgentHost"
-                                         code:500
-                                     userInfo:@{NSLocalizedDescriptionKey: exception.reason ?: @"screenshot 异常"}];
-        }
-        return nil;
+    } @catch (NSException *ignored) {
+        (void)ignored;
     }
+
+    // 路径 2: XCTRunnerDaemonSession requestScreenshotWithReply: (同步等待 3 秒)
+    if (self.daemonSession) {
+        @try {
+            SEL reqShotSel = NSSelectorFromString(@"requestScreenshotWithReply:");
+            if ([self.daemonSession respondsToSelector:reqShotSel]) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block NSData *captured = nil;
+                void (^replyBlock)(id, NSError *) = ^(id imgObj, NSError *err) {
+                    (void)err;
+                    if ([imgObj isKindOfClass:[NSData class]]) {
+                        captured = (NSData *)imgObj;
+                    } else if (imgObj) {
+                        SEL dataSel = NSSelectorFromString(@"data");
+                        SEL pngSel = NSSelectorFromString(@"PNGRepresentation");
+                        if ([imgObj respondsToSelector:dataSel]) {
+                            captured = ((NSData * (*)(id, SEL))objc_msgSend)(imgObj, dataSel);
+                        } else if ([imgObj respondsToSelector:pngSel]) {
+                            captured = ((NSData * (*)(id, SEL))objc_msgSend)(imgObj, pngSel);
+                        }
+                    }
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id))objc_msgSend)(self.daemonSession, reqShotSel, replyBlock);
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+                if (captured.length > 0) return captured;
+            }
+        } @catch (NSException *ignored) {
+            (void)ignored;
+        }
+    }
+
+    if (error) {
+        *error = [NSError errorWithDomain:@"IOSAgentHost"
+                                     code:503
+                                 userInfo:@{NSLocalizedDescriptionKey: @"截屏失败：XCUIScreen 与 DaemonSession 均未返回图像数据，请确认已激活 Automation Running"}];
+    }
+    return nil;
 }
+
+#pragma mark - Multi-Path Accessibility Tree (AXClient -> DaemonSession -> XCUIApplication)
 
 - (void)collectSnapshotsFromNode:(id)snapshot
                            query:(NSDictionary<NSString *, id> *)query
@@ -497,41 +680,124 @@
     }
 }
 
+- (NSArray *)fetchActiveApplicationElements {
+    // 1. axClient.activeApplications
+    if (self.axClient) {
+        SEL activeSel = NSSelectorFromString(@"activeApplications");
+        if ([self.axClient respondsToSelector:activeSel]) {
+            @try {
+                NSArray *apps = ((NSArray * (*)(id, SEL))objc_msgSend)(self.axClient, activeSel);
+                if (apps.count > 0) return apps;
+            } @catch (NSException *ignored) {
+                (void)ignored;
+            }
+        }
+    }
+
+    // 2. daemonSession.requestActiveApplicationsWithReply:
+    if (self.daemonSession) {
+        SEL reqAppsSel = NSSelectorFromString(@"requestActiveApplicationsWithReply:");
+        if ([self.daemonSession respondsToSelector:reqAppsSel]) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSArray *apps = nil;
+            void (^reply)(NSArray *, NSError *) = ^(NSArray *arr, NSError *err) {
+                (void)err;
+                apps = arr;
+                dispatch_semaphore_signal(sem);
+            };
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(self.daemonSession, reqAppsSel, reply);
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+            } @catch (NSException *ignored) {
+                (void)ignored;
+            }
+            if (apps.count > 0) return apps;
+        }
+    }
+    return @[];
+}
+
+- (nullable id)fetchSnapshotForElement:(id)elem {
+    // 1. axClient snapshotForElement:attributes:parameters:error:
+    if (self.axClient) {
+        SEL snapSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:error:");
+        if ([self.axClient respondsToSelector:snapSel]) {
+            @try {
+                NSError *err = nil;
+                id snap = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(self.axClient, snapSel, elem, nil, nil, &err);
+                if (snap) return snap;
+            } @catch (NSException *ignored) {
+                (void)ignored;
+            }
+        }
+    }
+
+    // 2. daemonSession requestSnapshotForElement:attributes:parameters:reply:
+    if (self.daemonSession) {
+        SEL reqSnapSel = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:reply:");
+        if ([self.daemonSession respondsToSelector:reqSnapSel]) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block id snap = nil;
+            void (^reply)(id, NSError *) = ^(id s, NSError *err) {
+                (void)err;
+                snap = s;
+                dispatch_semaphore_signal(sem);
+            };
+            @try {
+                ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(self.daemonSession, reqSnapSel, elem, nil, nil, reply);
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+            } @catch (NSException *ignored) {
+                (void)ignored;
+            }
+            if (snap) return snap;
+        }
+    }
+    return nil;
+}
+
 - (nullable NSArray<NSDictionary<NSString *, id> *> *)findNodesWithQuery:(NSDictionary<NSString *, id> *)query
                                                                    error:(NSError * _Nullable * _Nullable)error {
+    [self resolveAutomationClients];
     NSMutableArray<NSDictionary<NSString *, id> *> *results = [NSMutableArray array];
-    if (!self.axClient) {
+
+    if (!self.axClient && !self.daemonSession) {
         if (error) {
             *error = [NSError errorWithDomain:@"IOSAgentHost"
                                          code:503
-                                     userInfo:@{NSLocalizedDescriptionKey: @"AX 客户端未就绪，请先激活 Agent 模式"}];
+                                     userInfo:@{NSLocalizedDescriptionKey: @"未获取到 AXClient 或 DaemonSession，请先激活 Agent 模式"}];
         }
         return nil;
     }
 
     @try {
-        SEL activeAppsSel = NSSelectorFromString(@"activeApplications");
-        SEL snapshotSel = NSSelectorFromString(@"snapshotForElement:attributes:parameters:error:");
-        if (![self.axClient respondsToSelector:activeAppsSel]) {
-            if (error) {
-                *error = [NSError errorWithDomain:@"IOSAgentHost"
-                                             code:501
-                                         userInfo:@{NSLocalizedDescriptionKey: @"XCAXClient_iOS 不支持 activeApplications"}];
-            }
-            return nil;
-        }
-        NSArray *apps = ((NSArray * (*)(id, SEL))objc_msgSend)(self.axClient, activeAppsSel);
+        NSArray *apps = [self fetchActiveApplicationElements];
         for (id appElem in apps) {
-            if ([self.axClient respondsToSelector:snapshotSel]) {
-                NSError *snapErr = nil;
-                id snapshot = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(
-                    self.axClient, snapshotSel, appElem, nil, nil, &snapErr
-                );
-                if (snapshot) {
-                    [self collectSnapshotsFromNode:snapshot query:query results:results];
+            id snapshot = [self fetchSnapshotForElement:appElem];
+            if (snapshot) {
+                [self collectSnapshotsFromNode:snapshot query:query results:results];
+            }
+        }
+
+        // 兜底：若 activeApplications 为空，尝试直接通过 XCUIApplication(SpringBoard) 拿快照
+        if (results.count == 0) {
+            Class appCls = NSClassFromString(@"XCUIApplication");
+            if (appCls) {
+                SEL initPrivSel = NSSelectorFromString(@"initPrivateWithPath:bundleID:");
+                id appObj = [appCls alloc];
+                if ([appObj respondsToSelector:initPrivSel]) {
+                    appObj = ((id (*)(id, SEL, id, NSString *))objc_msgSend)(appObj, initPrivSel, nil, @"com.apple.springboard");
+                    SEL snapSel = NSSelectorFromString(@"snapshotWithError:");
+                    if ([appObj respondsToSelector:snapSel]) {
+                        NSError *snapErr = nil;
+                        id snap = ((id (*)(id, SEL, NSError **))objc_msgSend)(appObj, snapSel, &snapErr);
+                        if (snap) {
+                            [self collectSnapshotsFromNode:snap query:query results:results];
+                        }
+                    }
                 }
             }
         }
+
         return results;
     } @catch (NSException *exception) {
         if (error) {

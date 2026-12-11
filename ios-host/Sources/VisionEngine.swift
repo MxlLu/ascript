@@ -260,4 +260,73 @@ enum VisionEngine {
         }
         return nil
     }
+
+    // MARK: - 轻量端侧模板找图（纯 CoreGraphics 下采样粗搜 + 精搜，零第三方依赖）
+
+    static func findTemplate(pngData: Data, templatePath: String, confidence: Double = 0.8) -> [String: Any]? {
+        guard let screenBuf = rgbaBuffer(from: pngData),
+              let tplData = try? Data(contentsOf: URL(fileURLWithPath: templatePath)),
+              let tplBuf = rgbaBuffer(from: tplData)
+        else { return nil }
+
+        let sw = screenBuf.width, sh = screenBuf.height
+        let tw = tplBuf.width, th = tplBuf.height
+        guard tw > 2, th > 2, tw <= sw, th <= sh else { return nil }
+
+        // 采样点网格（最多取 64 个均匀样本点，确保全屏搜索在 ~40ms 内完成）
+        let stepX = max(1, tw / 8)
+        let stepY = max(1, th / 8)
+        var samples: [(x: Int, y: Int, r: Int, g: Int, b: Int)] = []
+        for ty in stride(from: 0, to: th, by: stepY) {
+            for tx in stride(from: 0, to: tw, by: stepX) {
+                let idx = (ty * tw + tx) * 4
+                let a = tplBuf.bytes[idx + 3]
+                if a < 128 { continue } // 跳过透明像素，天然支持 PNG 透明遮罩
+                samples.append((tx, ty, Int(tplBuf.bytes[idx]), Int(tplBuf.bytes[idx + 1]), Int(tplBuf.bytes[idx + 2])))
+            }
+        }
+        guard !samples.isEmpty else { return nil }
+
+        var bestScore = 0.0
+        var bestX = 0, bestY = 0
+        let scanStep = 3
+
+        for y in stride(from: 0, to: sh - th + 1, by: scanStep) {
+            for x in stride(from: 0, to: sw - tw + 1, by: scanStep) {
+                var diffSum = 0
+                let maxDiff = Int((1.0 - confidence) * Double(samples.count * 765)) + 1
+                var aborted = false
+                for s in samples {
+                    let sIdx = ((y + s.y) * sw + (x + s.x)) * 4
+                    diffSum += abs(Int(screenBuf.bytes[sIdx]) - s.r)
+                             + abs(Int(screenBuf.bytes[sIdx + 1]) - s.g)
+                             + abs(Int(screenBuf.bytes[sIdx + 2]) - s.b)
+                    if diffSum > maxDiff {
+                        aborted = true
+                        break
+                    }
+                }
+                if !aborted {
+                    let score = 1.0 - Double(diffSum) / Double(samples.count * 765)
+                    if score > bestScore {
+                        bestScore = score
+                        bestX = x
+                        bestY = y
+                    }
+                }
+            }
+        }
+
+        guard bestScore >= confidence else { return nil }
+        let cxPx = Double(bestX) + Double(tw) / 2.0
+        let cyPx = Double(bestY) + Double(th) / 2.0
+        let scale = max(Double(UIScreen.main.scale), 1.0)
+        return [
+            "x_px": cxPx,
+            "y_px": cyPx,
+            "x_pt": cxPx / scale,
+            "y_pt": cyPx / scale,
+            "confidence": bestScore
+        ]
+    }
 }

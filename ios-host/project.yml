@@ -20,12 +20,22 @@ targets:
     deploymentTarget: "15.0"
     sources:
       - path: Sources
+      - path: Resources/site-packages
+        type: folder
+        buildPhase: resources
+      - path: Resources/python
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - framework: Vendor/Python.xcframework
+        embed: true
+        codeSign: false
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: IOSAgentHost
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "1"
+        CFBundleDisplayName: AScriptAgent
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "2"
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -33,7 +43,7 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSLocalNetworkUsageDescription: "用于局域网内接收 Python 自动化脚本的本地调试与控制请求。"
+        NSLocalNetworkUsageDescription: "用于局域网内访问 Web Studio 并运行自动化脚本。"
         UIBackgroundModes:
           - audio
         LSApplicationQueriesSchemes:

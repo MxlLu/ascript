@@ -8,6 +8,8 @@ activator/build/
 activator/dist/
 ios-host/build/
 ios-host/Payload/
+ios-host/Vendor/
+ios-host/Resources/python/
 ios-host/*.xcodeproj/
 ios-host/*.ipa
 .DS_Store
