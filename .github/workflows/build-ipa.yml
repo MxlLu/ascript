@@ -32,39 +32,46 @@ jobs:
       - name: Download & Prepare BeeWare Python 3.12 iOS Support
         working-directory: ios-host
         run: |
-          mkdir -p Vendor Resources/python/lib/python3.12 /tmp/pysup
+          mkdir -p Vendor Resources/python/lib/python3.12/lib-dynload /tmp/pysup
           curl -fsSL https://github.com/beeware/Python-Apple-support/releases/download/3.12-b14/Python-3.12-iOS-support.b14.tar.gz -o /tmp/python-ios.tar.gz
           tar -xzf /tmp/python-ios.tar.gz -C /tmp/pysup
-          echo "=== Extracted top-level ==="
-          ls -la /tmp/pysup
+          echo "=== Extracted structure ==="
+          find /tmp/pysup -maxdepth 4
 
           # 1. 复制 Python.xcframework
-          cp -R /tmp/pysup/Python.xcframework Vendor/Python.xcframework
+          XCFW=$(find /tmp/pysup -name "Python.xcframework" -type d | head -n 1)
+          test -n "$XCFW"
+          cp -R "$XCFW" Vendor/Python.xcframework
 
-          # 2. 复制标准库到 Resources/python/lib/python3.12（兼容不同打包层级）
-          if [ -d /tmp/pysup/python-stdlib ]; then
-            cp -R /tmp/pysup/python-stdlib/. Resources/python/lib/python3.12/
-          elif [ -d /tmp/pysup/Python.xcframework/ios-arm64/lib/python3.12 ]; then
-            cp -R /tmp/pysup/Python.xcframework/ios-arm64/lib/python3.12/. Resources/python/lib/python3.12/
+          # 2. 动态定位包含 encodings/__init__.py 的真实 stdlib 目录（优先真机 ios-arm64 路径）
+          ENC_INIT=$(find /tmp/pysup -path '*/encodings/__init__.py' -type f | grep -v simulator | head -n 1 || true)
+          if [ -z "$ENC_INIT" ]; then
+            ENC_INIT=$(find /tmp/pysup -path '*/encodings/__init__.py' -type f | head -n 1)
+          fi
+          test -n "$ENC_INIT"
+          STDLIB_DIR=$(dirname "$(dirname "$ENC_INIT")")
+          echo "Found stdlib at: $STDLIB_DIR"
+          cp -R "$STDLIB_DIR/." Resources/python/lib/python3.12/
+
+          # 3. 定位并合并真机 arm64 lib-dynload 扩展模块
+          DYNLOAD_DIR=$(find /tmp/pysup -path '*ios-arm64*' -name 'lib-dynload' -type d | grep -v simulator | head -n 1 || true)
+          if [ -n "$DYNLOAD_DIR" ]; then
+            echo "Found arm64 lib-dynload at: $DYNLOAD_DIR"
+            cp -R "$DYNLOAD_DIR/." Resources/python/lib/python3.12/lib-dynload/
           fi
 
-          # 3. 合并 arm64 真机版 lib-dynload（如有独立目录）
-          if [ -d /tmp/pysup/Python.xcframework/ios-arm64/lib/python3.12/lib-dynload ]; then
-            mkdir -p Resources/python/lib/python3.12/lib-dynload
-            cp -R /tmp/pysup/Python.xcframework/ios-arm64/lib/python3.12/lib-dynload/. Resources/python/lib/python3.12/lib-dynload/
-          elif [ -d /tmp/pysup/platform-site/iphoneos.arm64 ]; then
-            cp -R /tmp/pysup/platform-site/iphoneos.arm64/. Resources/python/lib/python3.12/
-          fi
-
-          # 清理体积较大的测试与文档目录，瘦身 IPA
+          # 清理测试/桌面模块瘦身
           rm -rf Resources/python/lib/python3.12/test \
                  Resources/python/lib/python3.12/idlelib \
                  Resources/python/lib/python3.12/tkinter \
                  Resources/python/lib/python3.12/turtledemo \
                  Resources/python/lib/python3.12/pydoc_data
           find Resources/python -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
-          echo "=== Python stdlib prepared ==="
-          ls -la Resources/python/lib/python3.12 | head -n 25
+
+          # 硬断言：确保标准库核心文件存在
+          test -f Resources/python/lib/python3.12/encodings/__init__.py
+          test -f Resources/python/lib/python3.12/json/__init__.py
+          du -sh Resources/python Vendor/Python.xcframework
 
       - name: Generate Xcode project
         working-directory: ios-host
@@ -92,9 +99,10 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/IOSAgentHost.app Payload/
           echo "=== Verify embedded Python framework & stdlib ==="
-          ls -la Payload/IOSAgentHost.app/Frameworks || true
-          ls -la Payload/IOSAgentHost.app/python/lib/python3.12 | head -n 10 || true
-          ls -la Payload/IOSAgentHost.app/site-packages/ascript/ios || true
+          test -d Payload/IOSAgentHost.app/Frameworks/Python.framework
+          test -f Payload/IOSAgentHost.app/python/lib/python3.12/encodings/__init__.py
+          test -f Payload/IOSAgentHost.app/site-packages/ascript/ios/node.py
+          du -sh Payload/IOSAgentHost.app/Frameworks Payload/IOSAgentHost.app/python Payload/IOSAgentHost.app/site-packages
           zip -qry IOSAgentHost-unsigned.ipa Payload
           ls -lh IOSAgentHost-unsigned.ipa
 
