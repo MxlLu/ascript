@@ -8,5 +8,5 @@ If fso.FileExists("D:\Python312\pythonw.exe") Then
     pythonw = "D:\Python312\pythonw.exe"
 End If
 
-' 0 = 隐藏窗口（完全无黑框），False = 不阻塞
+shell.CurrentDirectory = scriptDir
 shell.Run """" & pythonw & """ """ & guiPy & """", 0, False

@@ -239,11 +239,11 @@ async def _install_ipa_one_async(udid: str, ipa_path: str) -> dict[str, Any]:
 
 
 class ActivatorBridge:
-    """暴露给前端页面的 Python JS API。"""
+    """暴露给前端页面的 Python JS API（注意：所有非接口属性必须以单下划线开头，避免 pywebview 递归反射）。"""
 
     def __init__(self) -> None:
-        self.window: Optional[webview.Window] = None
-        self.settings: dict[str, Any] = {
+        self._window: Optional[webview.Window] = None
+        self._settings: dict[str, Any] = {
             "proxy": os.environ.get("https_proxy") or os.environ.get("http_proxy") or "",
             "auto_refresh": True,
             "agent_port": 8765,
@@ -255,20 +255,20 @@ class ActivatorBridge:
             return asyncio.run(coro)
 
     def get_settings(self) -> dict[str, Any]:
-        return dict(self.settings)
+        return dict(self._settings)
 
     def save_settings(self, cfg: dict[str, Any]) -> dict[str, Any]:
         proxy = str(cfg.get("proxy", "")).strip()
-        self.settings["proxy"] = proxy
-        self.settings["auto_refresh"] = bool(cfg.get("auto_refresh", True))
-        self.settings["agent_port"] = int(cfg.get("agent_port", 8765))
+        self._settings["proxy"] = proxy
+        self._settings["auto_refresh"] = bool(cfg.get("auto_refresh", True))
+        self._settings["agent_port"] = int(cfg.get("agent_port", 8765))
         if proxy:
             os.environ["http_proxy"] = proxy
             os.environ["https_proxy"] = proxy
         else:
             os.environ.pop("http_proxy", None)
             os.environ.pop("https_proxy", None)
-        return {"ok": True, "settings": self.settings}
+        return {"ok": True, "settings": dict(self._settings)}
 
     def list_devices(self) -> dict[str, Any]:
         return self._run(_scan_devices_async())
@@ -283,14 +283,14 @@ class ActivatorBridge:
         return {"ok": any(r.get("ok") for r in results), "results": results}
 
     def pick_and_install_ipa(self, udids: list[str]) -> dict[str, Any]:
-        if not self.window:
+        if not self._window:
             return {"ok": False, "message": "窗口未就绪", "results": []}
         if not udids:
             return {"ok": False, "message": "请先连接并选择至少一台 iOS 设备", "results": []}
 
         file_types = ("iOS 应用包 (*.ipa)",)
         dialog_type = webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG
-        chosen = self.window.create_file_dialog(dialog_type, allow_multiple=False, file_types=file_types)
+        chosen = self._window.create_file_dialog(dialog_type, allow_multiple=False, file_types=file_types)
         if not chosen:
             return {"ok": False, "cancelled": True, "message": "已取消选择文件", "results": []}
 
@@ -913,19 +913,34 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 """
 
 
+def _show_error_dialog(msg: str) -> None:
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, msg, "ios-agent-active 启动异常", 0x10)
+    except Exception:
+        print(msg, file=sys.stderr)
+
+
 def main() -> None:
-    bridge = ActivatorBridge()
-    window = webview.create_window(
-        title="ios-agent-active v1.0",
-        html=HTML_TEMPLATE,
-        js_api=bridge,
-        width=1020,
-        height=660,
-        min_size=(860, 520),
-        background_color="#eef1f5",
-    )
-    bridge.window = window
-    webview.start(debug=False)
+    try:
+        bridge = ActivatorBridge()
+        window = webview.create_window(
+            title="ios-agent-active v1.0",
+            html=HTML_TEMPLATE,
+            js_api=bridge,
+            width=1020,
+            height=660,
+            min_size=(860, 520),
+            background_color="#eef1f5",
+        )
+        bridge._window = window
+        webview.start(debug=False)
+    except Exception as exc:
+        import traceback
+
+        _show_error_dialog(f"程序启动失败:\n{exc}\n\n{traceback.format_exc()}")
+        raise
 
 
 if __name__ == "__main__":
