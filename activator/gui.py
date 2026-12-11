@@ -21,6 +21,13 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+# pythonw.exe / PyInstaller --windowed 下 sys.stdout 和 sys.stderr 为 None，
+# 必须先兜底，否则 pymobiledevice3 / logging / pywebview 写流时会静默闪退。
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 import webview
 
 # 确保可导入同目录 activate.py 中的辅助函数
