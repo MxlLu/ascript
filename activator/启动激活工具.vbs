@@ -9,4 +9,4 @@ If fso.FileExists("D:\Python312\pythonw.exe") Then
 End If
 
 shell.CurrentDirectory = scriptDir
-shell.Run """" & pythonw & """ """ & guiPy & """", 0, False
+shell.Run """" & pythonw & """ """ & guiPy & """", 1, False
