@@ -35,28 +35,62 @@ def _ensure_dependencies() -> None:
         import pymobiledevice3  # noqa: F401
     except ImportError:
         print("[ERROR] 未安装 pymobiledevice3，请先执行：")
-        print("        pip install -r activator/requirements.txt")
+        print("        python -m pip install -r activator/requirements.txt")
         sys.exit(1)
 
 
-def _run_maybe_async(func: Any, *args: Any, **kwargs: Any) -> Any:
-    """兼容 pymobiledevice3 不同版本的同步/异步函数接口。"""
-    result = func(*args, **kwargs)
-    if inspect.isawaitable(result):
-        return asyncio.run(result)
-    return result
+async def _maybe_await(val: Any) -> Any:
+    """兼容 pymobiledevice3 v4~v10 同步接口与 v11+ async 协程接口。"""
+    if inspect.isawaitable(val):
+        return await val
+    return val
 
 
-def list_usb_devices() -> list[Any]:
+async def list_usb_devices() -> list[Any]:
     from pymobiledevice3.usbmux import list_devices
 
-    devices = list_devices()
-    # 优先 USB 连接设备
+    devices = await _maybe_await(list_devices())
     usb_devices = [d for d in devices if getattr(d, "is_usb", True)]
     return usb_devices or list(devices)
 
 
-def activate_device(udid: Optional[str] = None, check_only: bool = False, verbose: bool = False) -> int:
+async def _get_device_meta(lockdown: Any) -> tuple[str, str, str, str]:
+    all_vals = getattr(lockdown, "all_values", None) or {}
+    device_name = (
+        getattr(lockdown, "display_name", None)
+        or all_vals.get("DeviceName")
+        or "Unknown"
+    )
+    product_type = all_vals.get("ProductType") or getattr(lockdown, "hardware_model", None)
+    if not product_type and hasattr(lockdown, "get_value"):
+        try:
+            product_type = await _maybe_await(lockdown.get_value(key="ProductType"))
+        except Exception:
+            product_type = "Unknown"
+    ios_version = str(getattr(lockdown, "product_version", None) or all_vals.get("ProductVersion") or "Unknown")
+    build_version = str(
+        getattr(lockdown, "product_build_version", None)
+        or all_vals.get("BuildVersion")
+        or "Unknown"
+    )
+    return str(device_name), str(product_type or "Unknown"), ios_version, build_version
+
+
+async def _get_developer_mode(lockdown: Any) -> bool:
+    if hasattr(lockdown, "get_developer_mode_status"):
+        try:
+            return bool(await _maybe_await(lockdown.get_developer_mode_status()))
+        except Exception:
+            return True
+    if hasattr(lockdown, "developer_mode_status"):
+        try:
+            return bool(getattr(lockdown, "developer_mode_status"))
+        except Exception:
+            return True
+    return True
+
+
+async def activate_device_async(udid: Optional[str] = None, check_only: bool = False, verbose: bool = False) -> int:
     from pymobiledevice3.exceptions import (
         AlreadyMountedError,
         DeveloperModeIsNotEnabledError,
@@ -68,7 +102,7 @@ def activate_device(udid: Optional[str] = None, check_only: bool = False, verbos
     from pymobiledevice3.services.mobile_image_mounter import auto_mount
 
     try:
-        devices = list_usb_devices()
+        devices = await list_usb_devices()
     except Exception as exc:
         print(f"[ERROR] 无法访问 usbmuxd 服务: {exc}")
         print("        请确认 Windows 已安装 iTunes / Apple Devices 且 Apple Mobile Device Service 已启动。")
@@ -87,8 +121,9 @@ def activate_device(udid: Optional[str] = None, check_only: bool = False, verbos
     target_udid = udid or devices[0].serial
     print(f"[1/4] 检测到 {len(devices)} 台设备，正在连接 UDID: {target_udid}")
 
+    lockdown = None
     try:
-        lockdown = create_using_usbmux(serial=target_udid)
+        lockdown = await _maybe_await(create_using_usbmux(serial=target_udid))
     except UserDeniedPairingError:
         print("[ERROR] 手机端拒绝了信任配对，请重新插拔 USB 并点击“信任此电脑”。")
         return 4
@@ -101,59 +136,57 @@ def activate_device(udid: Optional[str] = None, check_only: bool = False, verbos
             traceback.print_exc()
         return 4
 
-    device_name = lockdown.all_values.get("DeviceName", "Unknown")
-    product_type = lockdown.all_values.get("ProductType", "Unknown")
-    ios_version = lockdown.product_version
-    build_version = lockdown.all_values.get("BuildVersion", "Unknown")
-
-    print(f"[2/4] 设备信息: {device_name} ({product_type}) | iOS {ios_version} ({build_version})")
-
-    # 检查开发者模式（iOS 16+ 必需）
-    major_version = int(str(ios_version).split(".")[0]) if ios_version else 0
-    dev_mode_enabled = True
     try:
-        dev_mode_enabled = bool(lockdown.developer_mode_status)
-    except Exception:
-        # iOS 15 没有开发者模式开关
-        dev_mode_enabled = True
+        device_name, product_type, ios_version, build_version = await _get_device_meta(lockdown)
+        print(f"[2/4] 设备信息: {device_name} ({product_type}) | iOS {ios_version} ({build_version})")
 
-    if major_version >= 16 and not dev_mode_enabled:
-        print("[WARN] 检测到当前设备未开启“开发者模式”！")
-        print("       请在 iPhone 上打开：设置 -> 隐私与安全性 -> 开发者模式 -> 开启并重启设备。")
+        major_version = int(ios_version.split(".")[0]) if ios_version and ios_version[0].isdigit() else 0
+        dev_mode_enabled = await _get_developer_mode(lockdown)
+
+        if major_version >= 16 and not dev_mode_enabled:
+            print("[WARN] 检测到当前设备未开启“开发者模式”！")
+            print("       请在 iPhone 上打开：设置 -> 隐私与安全性 -> 开发者模式 -> 开启并重启设备。")
+            try:
+                from pymobiledevice3.services.amfi import AmfiService
+
+                print("       正在尝试向设备发送“显示开发者模式入口”指令...")
+                amfi = AmfiService(lockdown)
+                await _maybe_await(amfi.reveal_developer_mode_option_in_ui())
+                print("       已触发显示，请在手机设置中开启并重启后重新运行本工具。")
+            except Exception:
+                pass
+            return 5
+
+        print(f"[3/4] 开发者模式状态: {'已开启' if dev_mode_enabled else '无需/未知'}")
+
+        if check_only:
+            print("[INFO] --check-only 模式：跳过镜像挂载，设备前置检查通过。")
+            return 0
+
+        print("[4/4] 正在自动挂载 DeveloperDiskImage（iOS 17+ 将联网获取 Apple TSS 个性化签名）...")
         try:
-            from pymobiledevice3.services.amfi import AmfiService
-
-            print("       正在尝试向设备发送“显示开发者模式入口”指令...")
-            AmfiService(lockdown).reveal_developer_mode_option_in_ui()
-            print("       已触发显示，请在手机设置中开启并重启后重新运行本工具。")
-        except Exception:
-            pass
-        return 5
-
-    print(f"[3/4] 开发者模式状态: {'已开启' if dev_mode_enabled else '无需/未知'}")
-
-    if check_only:
-        print("[INFO] --check-only 模式：跳过镜像挂载，设备前置检查通过。")
-        return 0
-
-    print("[4/4] 正在自动挂载 DeveloperDiskImage（iOS 17+ 将联网获取 Apple TSS 个性化签名）...")
-    try:
-        _run_maybe_async(auto_mount, lockdown)
-        print("[OK] DeveloperDiskImage 挂载成功！")
-    except AlreadyMountedError:
-        print("[OK] DeveloperDiskImage 已处于挂载状态，无需重复挂载！")
-    except DeveloperModeIsNotEnabledError:
-        print("[ERROR] 手机未开启开发者模式，请在 设置 -> 隐私与安全性 -> 开发者模式 中开启并重启。")
-        return 5
-    except Exception as exc:
-        print(f"[ERROR] DeveloperDiskImage 挂载失败: {exc}")
-        print("        常见原因：")
-        print("        1. iOS 17+ 需要本机可访问苹果服务器与 GitHub 以下载/签发 Personalized DDI")
-        print("        2. 请升级 pymobiledevice3 到最新版本：pip install -U pymobiledevice3")
-        print("        3. 确认手机处于解锁状态且未锁屏")
-        if verbose:
-            traceback.print_exc()
-        return 6
+            await _maybe_await(auto_mount(lockdown))
+            print("[OK] DeveloperDiskImage 挂载成功！")
+        except AlreadyMountedError:
+            print("[OK] DeveloperDiskImage 已处于挂载状态，无需重复挂载！")
+        except DeveloperModeIsNotEnabledError:
+            print("[ERROR] 手机未开启开发者模式，请在 设置 -> 隐私与安全性 -> 开发者模式 中开启并重启。")
+            return 5
+        except Exception as exc:
+            print(f"[ERROR] DeveloperDiskImage 挂载失败: {exc}")
+            print("        常见原因：")
+            print("        1. iOS 17+ 需要本机可访问苹果服务器与 GitHub 以下载/签发 Personalized DDI")
+            print("        2. 请升级 pymobiledevice3 到最新版本：python -m pip install -U pymobiledevice3")
+            print("        3. 确认手机处于解锁状态且未锁屏")
+            if verbose:
+                traceback.print_exc()
+            return 6
+    finally:
+        if lockdown is not None and hasattr(lockdown, "close"):
+            try:
+                await _maybe_await(lockdown.close())
+            except Exception:
+                pass
 
     print("\n" + "-" * 64)
     print("  激活准备已完成！请按以下 3 步在手机上完成端侧 Agent 启动：")
@@ -177,7 +210,9 @@ def main() -> None:
     parser.add_argument("--no-pause", action="store_true", help="执行结束后不等待回车直接退出")
     args = parser.parse_args()
 
-    code = activate_device(udid=args.udid, check_only=args.check_only, verbose=args.verbose)
+    code = asyncio.run(
+        activate_device_async(udid=args.udid, check_only=args.check_only, verbose=args.verbose)
+    )
     if not args.no_pause and getattr(sys, "frozen", False):
         input("\n按回车键退出...")
     sys.exit(code)
