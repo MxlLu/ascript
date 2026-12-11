@@ -11,7 +11,7 @@ on:
 jobs:
   build-ios-unsigned-ipa:
     name: Cloud Build iOS Host Unsigned IPA (No Mac Needed)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
