@@ -1,0 +1,62 @@
+name: IOSAgentHost
+options:
+  bundleIdPrefix: com.iosagent
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    CLANG_ENABLE_MODULES: YES
+
+targets:
+  IOSAgentHost:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: IOSAgentHost
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: "用于局域网内接收 Python 自动化脚本的本地调试与控制请求。"
+        UIBackgroundModes:
+          - audio
+        LSApplicationQueriesSchemes:
+          - weixin
+          - alipays
+          - taobao
+          - snssdk1128
+          - xhsdiscover
+          - mqq
+          - bilibili
+          - imeituan
+          - openApp.jdMobile
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.iosagent.host
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/IOSAgentHost-Bridging-Header.h
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "/System/Developer/Library/Frameworks"
+          - "/System/Developer/Library/PrivateFrameworks"
+          - "/Developer/Library/Frameworks"
+          - "/Developer/Library/PrivateFrameworks"

@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+logs/
+activator/build/
+activator/dist/
+ios-host/build/
+ios-host/Payload/
+ios-host/*.xcodeproj/
+ios-host/*.ipa
+.DS_Store

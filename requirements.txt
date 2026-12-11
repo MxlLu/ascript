@@ -1,0 +1,6 @@
+requests>=2.31.0
+pillow>=10.0.0
+opencv-python>=4.9.0
+numpy>=1.26.0
+# 可选：离线 OCR（启用 Ocr.find 时安装）
+# rapidocr-onnxruntime>=1.3.0

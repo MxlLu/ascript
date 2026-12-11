@@ -1,0 +1,2 @@
+pymobiledevice3>=4.14.0
+pyinstaller>=6.10.0

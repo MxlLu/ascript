@@ -1,0 +1,78 @@
+name: Build iOS Host IPA & Windows Activator
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios-host/**"
+      - "activator/**"
+      - ".github/workflows/build-ipa.yml"
+
+jobs:
+  build-ios-unsigned-ipa:
+    name: Cloud Build iOS Host Unsigned IPA (No Mac Needed)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios-host
+        run: xcodegen generate
+
+      - name: Build unsigned arm64 app
+        working-directory: ios-host
+        run: |
+          xcodebuild \
+            -project IOSAgentHost.xcodeproj \
+            -scheme IOSAgentHost \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: ios-host
+        run: |
+          rm -rf Payload IOSAgentHost-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/IOSAgentHost.app Payload/
+          zip -qry IOSAgentHost-unsigned.ipa Payload
+          ls -lh IOSAgentHost-unsigned.ipa
+
+      - name: Upload IOSAgentHost-unsigned.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: IOSAgentHost-unsigned-ipa
+          path: ios-host/IOSAgentHost-unsigned.ipa
+          retention-days: 30
+
+  build-windows-activator-exe:
+    name: Build Windows One-Click DDI Activator EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build ios-agent-active.exe
+        shell: pwsh
+        run: ./activator/build_exe.ps1
+
+      - name: Upload ios-agent-active.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-agent-active-windows-exe
+          path: activator/dist/ios-agent-active.exe
+          retention-days: 30
