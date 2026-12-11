@@ -40,6 +40,9 @@ class AgentClient:
         self.base_url = (base_url or _load_default_host_url()).rstrip("/")
         self.timeout = timeout
         self._cached_info: Optional[dict[str, Any]] = None
+        # 局域网直连手机，禁用系统 HTTP 代理，避免 Clash/v2ray 等拦截 192.168.x.x 返回 400
+        self._session = requests.Session()
+        self._session.trust_env = False
 
     def _check_response(self, resp: requests.Response) -> dict[str, Any]:
         try:
@@ -60,26 +63,30 @@ class AgentClient:
     def health(self, refresh: bool = True) -> dict[str, Any]:
         if not refresh and self._cached_info is not None:
             return self._cached_info
-        resp = requests.get(f"{self.base_url}/health", timeout=self.timeout)
+        resp = self._session.get(f"{self.base_url}/health", timeout=self.timeout)
         payload = self._check_response(resp)
         info = payload.get("data", {})
         self._cached_info = info
         return info
 
     def activate(self) -> dict[str, Any]:
-        resp = requests.post(f"{self.base_url}/activate", json={}, timeout=max(self.timeout, 30.0))
+        resp = self._session.post(f"{self.base_url}/activate", json={}, timeout=max(self.timeout, 30.0))
         return self._check_response(resp)
 
     def screenshot_bytes(self) -> bytes:
-        resp = requests.get(f"{self.base_url}/screenshot", timeout=self.timeout)
+        resp = self._session.get(f"{self.base_url}/screenshot", timeout=self.timeout)
         if resp.status_code == 503:
             raise NeedReactivationError("截屏失败：Agent 未处于 Automation Running 状态")
         if resp.status_code != 200:
             raise AgentError(f"截屏失败 (HTTP {resp.status_code}): {resp.text[:200]}")
         return resp.content
 
+    def get_json(self, path: str) -> dict[str, Any]:
+        resp = self._session.get(f"{self.base_url}{path}", timeout=self.timeout)
+        return self._check_response(resp)
+
     def post_json(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        resp = requests.post(f"{self.base_url}{path}", json=body, timeout=self.timeout)
+        resp = self._session.post(f"{self.base_url}{path}", json=body, timeout=self.timeout)
         return self._check_response(resp)
 
 

@@ -3,8 +3,10 @@ import Foundation
 import Network
 import UIKit
 
-/// 零第三方依赖的本地 HTTP/1.1 控制服务（基于 Network.framework）。
-/// 监听 0.0.0.0:8765，支持激活后拔掉 USB 通过局域网或本机 127.0.0.1 控制。
+/// 零第三方依赖的本地 HTTP/1.1 控制与 Web IDE 服务（基于 Network.framework）。
+/// 监听 0.0.0.0:8765：
+///   - 浏览器打开 http://<手机IP>:8765 直接进入内置 Web IDE 在线编程、抓屏、看控件树、脱机运行
+///   - 同时对外暴露全套 REST API 供电脑端 Python SDK 远程调用
 final class LocalAgentServer: ObservableObject {
     @Published private(set) var isListening: Bool = false
     @Published private(set) var localAddress: String = "127.0.0.1"
@@ -45,7 +47,7 @@ final class LocalAgentServer: ObservableObject {
                         self.localAddress = ip
                         self.isListening = true
                     }
-                    self.appendLog("HTTP 控制服务已启动: http://\(ip):\(self.port)")
+                    self.appendLog("Web IDE & 控制服务已启动: http://\(ip):\(self.port)")
                 case .failed(let err):
                     DispatchQueue.main.async {
                         self.isListening = false
@@ -75,28 +77,63 @@ final class LocalAgentServer: ObservableObject {
 
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, error in
-            guard let self = self, let data = data, error == nil else {
+        receiveFullRequest(connection: connection, buffer: Data())
+    }
+
+    /// 完整读取 HTTP 头 + Content-Length 指定的请求体，避免长脚本保存时 TCP 拆包截断。
+    private func receiveFullRequest(connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 131072) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            if error != nil {
                 connection.cancel()
                 return
             }
-            self.routeRawHTTP(data: data, connection: connection)
+            var acc = buffer
+            if let chunk = data {
+                acc.append(chunk)
+            }
+            if acc.count > 4 * 1024 * 1024 {
+                self.sendJSON(status: 413, payload: ["ok": false, "error": "payload_too_large"], on: connection)
+                return
+            }
+            if let separatorRange = acc.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = acc.subdata(in: 0..<separatorRange.lowerBound)
+                let bodyStart = separatorRange.upperBound
+                let contentLength = self.parseContentLength(headerData)
+                if acc.count - bodyStart >= contentLength || isComplete {
+                    self.routeRawHTTP(headerData: headerData, bodyData: acc.subdata(in: bodyStart..<acc.count), connection: connection)
+                    return
+                }
+            } else if isComplete {
+                connection.cancel()
+                return
+            }
+            self.receiveFullRequest(connection: connection, buffer: acc)
         }
     }
 
-    private func routeRawHTTP(data: Data, connection: NWConnection) {
-        guard let raw = String(data: data, encoding: .utf8) else {
+    private func parseContentLength(_ headerData: Data) -> Int {
+        guard let text = String(data: headerData, encoding: .utf8) else { return 0 }
+        for line in text.components(separatedBy: "\r\n") {
+            let lower = line.lowercased()
+            if lower.hasPrefix("content-length:") {
+                let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                return Int(val) ?? 0
+            }
+        }
+        return 0
+    }
+
+    private func routeRawHTTP(headerData: Data, bodyData: Data, connection: NWConnection) {
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
             sendJSON(status: 400, payload: ["ok": false, "error": "invalid_utf8"], on: connection)
             return
         }
-
-        let parts = raw.components(separatedBy: "\r\n\r\n")
-        let headerLines = (parts.first ?? "").components(separatedBy: "\r\n")
+        let headerLines = headerText.components(separatedBy: "\r\n")
         guard let requestLine = headerLines.first else {
             sendJSON(status: 400, payload: ["ok": false, "error": "empty_request"], on: connection)
             return
         }
-
         let tokens = requestLine.components(separatedBy: " ")
         guard tokens.count >= 2 else {
             sendJSON(status: 400, payload: ["ok": false, "error": "malformed_request_line"], on: connection)
@@ -105,14 +142,20 @@ final class LocalAgentServer: ObservableObject {
 
         let method = tokens[0].uppercased()
         let path = tokens[1].components(separatedBy: "?").first ?? "/"
-        let bodyString = parts.count > 1 ? parts.dropFirst().joined(separator: "\r\n\r\n") : ""
-        let jsonBody = parseJSONObject(bodyString)
+        let jsonBody = parseJSONObject(bodyData)
 
         let engine = AutomationEngine.shared()
 
         switch (method, path) {
+        // MARK: Web IDE 首页
+        case ("GET", "/"), ("GET", "/index.html"):
+            sendBinary(status: 200, contentType: "text/html; charset=utf-8", body: Data(WebIDEPage.html.utf8), on: connection)
+
+        // MARK: 状态与激活
         case ("GET", "/health"), ("GET", "/status"):
-            let status = engine.probeStatus()
+            var status = engine.probeStatus()
+            status["orientation"] = AppLauncher.orientationName()
+            status["runtime_running"] = ScriptRuntime.shared.isRunning
             sendJSON(status: 200, payload: ["ok": true, "data": status], on: connection)
 
         case ("POST", "/activate"):
@@ -126,18 +169,65 @@ final class LocalAgentServer: ObservableObject {
                 )
             }
 
+        // MARK: 截屏与端侧视觉（Apple Vision OCR / 条码 / 取色 / 多点找色）
         case ("GET", "/screenshot"):
             do {
                 let png = try engine.captureScreenPNGData()
                 sendBinary(status: 200, contentType: "image/png", body: png, on: connection)
             } catch {
-                sendJSON(
-                    status: 503,
-                    payload: ["ok": false, "error": error.localizedDescription],
-                    on: connection
-                )
+                sendJSON(status: 503, payload: ["ok": false, "error": error.localizedDescription], on: connection)
             }
 
+        case ("POST", "/vision/ocr"):
+            do {
+                let png = try engine.captureScreenPNGData()
+                let keyword = jsonBody["keyword"] as? String
+                let minConf = Float((jsonBody["confidence"] as? Double) ?? 0.4)
+                var region: CGRect? = nil
+                if let r = jsonBody["region"] as? [Double], r.count == 4 {
+                    region = CGRect(x: r[0], y: r[1], width: r[2] - r[0], height: r[3] - r[1])
+                }
+                let items = VisionEngine.recognizeText(pngData: png, keyword: keyword, region: region, minConfidence: minConf)
+                sendJSON(status: 200, payload: ["ok": true, "items": items], on: connection)
+            } catch {
+                sendJSON(status: 503, payload: ["ok": false, "error": error.localizedDescription], on: connection)
+            }
+
+        case ("POST", "/vision/barcode"):
+            do {
+                let png = try engine.captureScreenPNGData()
+                let items = VisionEngine.detectBarcodes(pngData: png)
+                sendJSON(status: 200, payload: ["ok": true, "items": items], on: connection)
+            } catch {
+                sendJSON(status: 503, payload: ["ok": false, "error": error.localizedDescription], on: connection)
+            }
+
+        case ("POST", "/vision/color"):
+            do {
+                let png = try engine.captureScreenPNGData()
+                let xPx = (jsonBody["x_px"] as? Int) ?? Int((jsonBody["x_px"] as? Double) ?? 0)
+                let yPx = (jsonBody["y_px"] as? Int) ?? Int((jsonBody["y_px"] as? Double) ?? 0)
+                if let hit = VisionEngine.pickColor(pngData: png, xPx: xPx, yPx: yPx) {
+                    sendJSON(status: 200, payload: ["ok": true, "color": hit], on: connection)
+                } else {
+                    sendJSON(status: 400, payload: ["ok": false, "error": "out_of_bounds"], on: connection)
+                }
+            } catch {
+                sendJSON(status: 503, payload: ["ok": false, "error": error.localizedDescription], on: connection)
+            }
+
+        case ("POST", "/vision/find_colors"):
+            do {
+                let png = try engine.captureScreenPNGData()
+                let pattern = (jsonBody["pattern"] as? String) ?? ""
+                let tolerance = (jsonBody["tolerance"] as? Int) ?? 18
+                let hit = VisionEngine.findColors(pngData: png, pattern: pattern, tolerance: tolerance)
+                sendJSON(status: 200, payload: ["ok": true, "match": hit ?? NSNull()], on: connection)
+            } catch {
+                sendJSON(status: 503, payload: ["ok": false, "error": error.localizedDescription], on: connection)
+            }
+
+        // MARK: 控件树与点探测
         case ("POST", "/nodes/find"):
             do {
                 let nodes = try engine.findNodes(withQuery: jsonBody)
@@ -146,14 +236,27 @@ final class LocalAgentServer: ObservableObject {
                 sendJSON(status: 503, payload: ["ok": false, "error": error.localizedDescription], on: connection)
             }
 
+        case ("POST", "/nodes/hit_test"):
+            let pt = resolvePoint(x: jsonBody["x"], y: jsonBody["y"], normalized: (jsonBody["normalized"] as? Bool) ?? false)
+            do {
+                let node = try engine.hitTest(at: pt)
+                sendJSON(status: 200, payload: ["ok": true, "node": node.isEmpty ? NSNull() : node], on: connection)
+            } catch {
+                sendJSON(status: 503, payload: ["ok": false, "error": error.localizedDescription], on: connection)
+            }
+
+        // MARK: 动作合成
         case ("POST", "/action/tap"):
             let pt = resolvePoint(x: jsonBody["x"], y: jsonBody["y"], normalized: (jsonBody["normalized"] as? Bool) ?? false)
             engine.tap(at: pt) { [weak self] success, errMsg in
-                self?.sendJSON(
-                    status: success ? 200 : 503,
-                    payload: ["ok": success, "x": pt.x, "y": pt.y, "error": errMsg ?? NSNull()],
-                    on: connection
-                )
+                self?.sendJSON(status: success ? 200 : 503, payload: ["ok": success, "x": pt.x, "y": pt.y, "error": errMsg ?? NSNull()], on: connection)
+            }
+
+        case ("POST", "/action/long_press"):
+            let pt = resolvePoint(x: jsonBody["x"], y: jsonBody["y"], normalized: (jsonBody["normalized"] as? Bool) ?? false)
+            let durationMs = (jsonBody["duration_ms"] as? Double) ?? 800.0
+            engine.longPress(at: pt, duration: durationMs / 1000.0) { [weak self] success, errMsg in
+                self?.sendJSON(status: success ? 200 : 503, payload: ["ok": success, "x": pt.x, "y": pt.y, "error": errMsg ?? NSNull()], on: connection)
             }
 
         case ("POST", "/action/swipe"):
@@ -162,37 +265,74 @@ final class LocalAgentServer: ObservableObject {
             let end = resolvePoint(x: jsonBody["x2"], y: jsonBody["y2"], normalized: normalized)
             let durationMs = (jsonBody["duration_ms"] as? Double) ?? 350.0
             engine.swipe(from: start, to: end, duration: durationMs / 1000.0) { [weak self] success, errMsg in
-                self?.sendJSON(
-                    status: success ? 200 : 503,
-                    payload: ["ok": success, "error": errMsg ?? NSNull()],
-                    on: connection
-                )
+                self?.sendJSON(status: success ? 200 : 503, payload: ["ok": success, "error": errMsg ?? NSNull()], on: connection)
             }
 
         case ("POST", "/action/home"):
             engine.pressHome { [weak self] success, errMsg in
-                self?.sendJSON(
-                    status: success ? 200 : 503,
-                    payload: ["ok": success, "error": errMsg ?? NSNull()],
-                    on: connection
-                )
+                self?.sendJSON(status: success ? 200 : 503, payload: ["ok": success, "error": errMsg ?? NSNull()], on: connection)
             }
 
+        // MARK: 系统能力（60+ App 启动 / 剪贴板 / 本地通知）
         case ("POST", "/system/app_start"):
-            let scheme = (jsonBody["url_scheme"] as? String) ?? ""
-            guard !scheme.isEmpty, let url = URL(string: scheme) else {
-                sendJSON(status: 400, payload: ["ok": false, "error": "missing_or_invalid_url_scheme"], on: connection)
+            let target = (jsonBody["name"] as? String) ?? (jsonBody["url_scheme"] as? String) ?? ""
+            guard !target.isEmpty else {
+                sendJSON(status: 400, payload: ["ok": false, "error": "missing_app_name_or_scheme"], on: connection)
                 return
             }
-            DispatchQueue.main.async {
-                UIApplication.shared.open(url, options: [:]) { [weak self] opened in
-                    self?.sendJSON(
-                        status: opened ? 200 : 400,
-                        payload: ["ok": opened, "url_scheme": scheme],
-                        on: connection
-                    )
-                }
+            AppLauncher.openApp(target) { [weak self] opened, scheme in
+                self?.sendJSON(status: opened ? 200 : 400, payload: ["ok": opened, "url_scheme": scheme], on: connection)
             }
+
+        case ("GET", "/system/apps"):
+            sendJSON(status: 200, payload: ["ok": true, "apps": AppLauncher.schemeMap], on: connection)
+
+        case ("GET", "/system/clipboard"):
+            sendJSON(status: 200, payload: ["ok": true, "text": AppLauncher.getClipboard()], on: connection)
+
+        case ("POST", "/system/clipboard"):
+            let text = (jsonBody["text"] as? String) ?? ""
+            AppLauncher.setClipboard(text)
+            sendJSON(status: 200, payload: ["ok": true], on: connection)
+
+        case ("POST", "/system/notify"):
+            let title = (jsonBody["title"] as? String) ?? "IOSAgentHost"
+            let body = (jsonBody["body"] as? String) ?? ""
+            AppLauncher.sendNotification(title: title, body: body)
+            sendJSON(status: 200, payload: ["ok": true], on: connection)
+
+        // MARK: 端侧脚本管理与脱机运行引擎
+        case ("GET", "/scripts"):
+            sendJSON(status: 200, payload: ["ok": true, "scripts": ScriptStorage.shared.listScripts()], on: connection)
+
+        case ("POST", "/scripts/save"):
+            let name = (jsonBody["name"] as? String) ?? "script.js"
+            let code = (jsonBody["code"] as? String) ?? ""
+            do {
+                let saved = try ScriptStorage.shared.saveScript(name: name, code: code)
+                sendJSON(status: 200, payload: ["ok": true, "name": saved], on: connection)
+            } catch {
+                sendJSON(status: 500, payload: ["ok": false, "error": error.localizedDescription], on: connection)
+            }
+
+        case ("POST", "/scripts/delete"):
+            let name = (jsonBody["name"] as? String) ?? ""
+            let deleted = ScriptStorage.shared.deleteScript(name: name)
+            sendJSON(status: 200, payload: ["ok": deleted], on: connection)
+
+        case ("POST", "/runtime/run"):
+            let name = (jsonBody["name"] as? String) ?? "inline.js"
+            let code = (jsonBody["code"] as? String) ?? ""
+            let (started, message) = ScriptRuntime.shared.run(name: name, code: code)
+            appendLog("脚本运行: \(name) -> \(message)")
+            sendJSON(status: started ? 200 : 409, payload: ["ok": started, "message": message], on: connection)
+
+        case ("POST", "/runtime/stop"):
+            ScriptRuntime.shared.stop()
+            sendJSON(status: 200, payload: ["ok": true], on: connection)
+
+        case ("GET", "/runtime/status"):
+            sendJSON(status: 200, payload: ["ok": true, "data": ScriptRuntime.shared.statusSnapshot()], on: connection)
 
         default:
             sendJSON(status: 404, payload: ["ok": false, "error": "not_found", "path": path], on: connection)
@@ -209,31 +349,16 @@ final class LocalAgentServer: ObservableObject {
         return CGPoint(x: fx, y: fy)
     }
 
-    private func parseJSONObject(_ text: String) -> [String: Any] {
-        guard let data = text.data(using: .utf8),
+    private func parseJSONObject(_ data: Data) -> [String: Any] {
+        guard !data.isEmpty,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return [:]
-        }
+        else { return [:] }
         return obj
     }
 
     private func sendJSON(status: Int, payload: [String: Any], on connection: NWConnection) {
-        let sanitized = sanitizeForJSON(payload)
-        let body = (try? JSONSerialization.data(withJSONObject: sanitized, options: [])) ?? Data("{}".utf8)
+        let body = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
         sendBinary(status: status, contentType: "application/json; charset=utf-8", body: body, on: connection)
-    }
-
-    private func sanitizeForJSON(_ dict: [String: Any]) -> [String: Any] {
-        var out: [String: Any] = [:]
-        for (k, v) in dict {
-            if case Optional<Any>.none = v {
-                out[k] = NSNull()
-            } else {
-                out[k] = v
-            }
-        }
-        return out
     }
 
     private func sendBinary(status: Int, contentType: String, body: Data, on connection: NWConnection) {
@@ -241,6 +366,7 @@ final class LocalAgentServer: ObservableObject {
         let header = "HTTP/1.1 \(status) \(reason)\r\n" +
             "Content-Type: \(contentType)\r\n" +
             "Content-Length: \(body.count)\r\n" +
+            "Cache-Control: no-store\r\n" +
             "Connection: close\r\n\r\n"
         var response = Data(header.utf8)
         response.append(body)

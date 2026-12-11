@@ -40,12 +40,34 @@ targets:
           - weixin
           - alipays
           - taobao
+          - tmall
           - snssdk1128
+          - snssdk2329
+          - kwai
           - xhsdiscover
           - mqq
+          - wxwork
+          - dingtalk
+          - lark
+          - sinaweibo
+          - zhihu
           - bilibili
           - imeituan
+          - eleme
+          - dianping
+          - pinduoduo
+          - fleamarket
           - openApp.jdMobile
+          - iosamap
+          - baidumap
+          - diditaxi
+          - qiyi-iphone
+          - tenvideo
+          - youku
+          - orpheus
+          - qqmusic
+          - baiduboxapp
+          - quark
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.iosagent.host

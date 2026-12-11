@@ -58,6 +58,20 @@ def swipe(
     )
 
 
+def long_press(
+    x: float,
+    y: float,
+    duration: int = 800,
+    normalized: Optional[bool] = None,
+) -> dict:
+    """长按屏幕坐标（duration 单位毫秒）。"""
+    use_norm = _is_normalized(x, y) if normalized is None else normalized
+    return get_client().post_json(
+        "/action/long_press",
+        {"x": float(x), "y": float(y), "duration_ms": int(duration), "normalized": use_norm},
+    )
+
+
 def home() -> dict:
     """按下系统 Home 键回到主屏幕。"""
     return get_client().post_json("/action/home", {})

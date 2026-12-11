@@ -25,7 +25,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 合成单点触控（逻辑坐标 pt）
 - (void)tapAtPoint:(CGPoint)point completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
 
-/// 合成滑动手势（逻辑坐标 pt，duration 单位秒）
+/// 合成长按触控（逻辑坐标 pt，duration 单位秒）
+- (void)longPressAtPoint:(CGPoint)point
+                duration:(NSTimeInterval)duration
+              completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
+
+/// 合成拟人化滑动手势（逻辑坐标 pt，duration 单位秒）
 - (void)swipeFromPoint:(CGPoint)start
                toPoint:(CGPoint)end
               duration:(NSTimeInterval)duration
@@ -40,6 +45,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 按条件检索当前前台应用的可访问性控件节点
 - (nullable NSArray<NSDictionary<NSString *, id> *> *)findNodesWithQuery:(NSDictionary<NSString *, id> *)query
                                                                    error:(NSError * _Nullable * _Nullable)error;
+
+/// 点探测：按逻辑坐标 (pt) 反查该位置最内层可见控件
+- (nullable NSDictionary<NSString *, id> *)hitTestAtPoint:(CGPoint)point
+                                                    error:(NSError * _Nullable * _Nullable)error;
 
 @end
 

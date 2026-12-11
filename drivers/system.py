@@ -34,8 +34,17 @@ def activate() -> dict[str, Any]:
 
 
 def app_start(app_name_or_scheme: str) -> dict[str, Any]:
-    """支持直接传入中文名（如 '微信'）或完整 URL Scheme（如 'weixin://'）。"""
-    scheme = APP_SCHEME_MAP.get(app_name_or_scheme, app_name_or_scheme)
-    if "://" not in scheme:
-        scheme = f"{scheme}://"
-    return get_client().post_json("/system/app_start", {"url_scheme": scheme})
+    """支持直接传入中文名（如 '微信'）或完整 URL Scheme（端侧内置 60+ 常用 App）。"""
+    return get_client().post_json("/system/app_start", {"name": app_name_or_scheme})
+
+
+def set_clipboard(text: str) -> dict[str, Any]:
+    return get_client().post_json("/system/clipboard", {"text": text})
+
+
+def get_clipboard() -> str:
+    return str(get_client().get_json("/system/clipboard").get("text", ""))
+
+
+def notify(title: str, body: str = "") -> dict[str, Any]:
+    return get_client().post_json("/system/notify", {"title": title, "body": body})

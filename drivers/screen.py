@@ -1,4 +1,4 @@
-"""仿 AScript screen 模块：截屏、多尺度模板找图与离线 OCR（自动完成 px -> pt 换算）。"""
+"""仿 AScript screen 模块：截屏、多尺度模板找图、离线 OCR（RapidOCR / 端侧 Apple Vision）、条码与多点找色。"""
 
 from __future__ import annotations
 
@@ -108,20 +108,56 @@ class Ocr:
             try:
                 from rapidocr_onnxruntime import RapidOCR
             except ImportError as exc:
-                raise AgentError("未安装离线 OCR 引擎，请执行: pip install rapidocr-onnxruntime") from exc
+                raise AgentError("未安装电脑端 RapidOCR，请安装 rapidocr-onnxruntime 或直接改用 Ocr.vision() 调用手机端 Apple Vision") from exc
             cls._engine = RapidOCR()
         return cls._engine
+
+    @classmethod
+    def vision(
+        cls,
+        keyword: str = "",
+        region: Optional[tuple[float, float, float, float]] = None,
+        confidence: float = 0.4,
+    ) -> list[VisualMatch]:
+        """调用 iPhone 端侧原生 Apple Vision 离线 OCR（无需电脑装任何 OCR 库）。"""
+        body: dict = {"keyword": keyword, "confidence": float(confidence)}
+        if region is not None:
+            body["region"] = [float(v) for v in region]
+        res = get_client().post_json("/vision/ocr", body)
+        out: list[VisualMatch] = []
+        for it in res.get("items", []):
+            c_px = it.get("center_px", {"x": 0, "y": 0})
+            c_pt = it.get("center", {"x": 0, "y": 0})
+            out.append(
+                VisualMatch(
+                    x_px=float(c_px["x"]),
+                    y_px=float(c_px["y"]),
+                    x_pt=float(c_pt["x"]),
+                    y_pt=float(c_pt["y"]),
+                    confidence=float(it.get("confidence", 0.0)),
+                    text=str(it.get("text", "")),
+                )
+            )
+        return out
 
     @classmethod
     def find(
         cls,
         keyword: str,
         region: Optional[tuple[float, float, float, float]] = None,
-        confidence: float = 0.80,
+        confidence: float = 0.5,
     ) -> Optional[VisualMatch]:
+        """优先调用手机端侧 Apple Vision 离线 OCR；若失败则回退电脑端 RapidOCR。"""
+        try:
+            hits = cls.vision(keyword=keyword, region=region, confidence=confidence)
+            if hits:
+                return hits[0]
+            return None
+        except Exception:
+            pass
+
         pil_img = Screen.capture()
         full_w, full_h = pil_img.size
-
         offset_x, offset_y = 0, 0
         crop_img = pil_img
         if region is not None:
@@ -151,3 +187,31 @@ class Ocr:
                     text=str(text),
                 )
         return None
+
+
+class Barcode:
+    @staticmethod
+    def scan() -> list[dict]:
+        """调用 iPhone 端侧原生 Vision 二维码/条码识别。"""
+        return list(get_client().post_json("/vision/barcode", {}).get("items", []))
+
+
+class FindColors:
+    @staticmethod
+    def find(pattern: str, tolerance: int = 18) -> Optional[VisualMatch]:
+        """调用 iPhone 端侧多点比色/找色（支持 '243,842,#040404|...' 或 '#FF3B30|10,0,#FFFFFF'）。"""
+        res = get_client().post_json("/vision/find_colors", {"pattern": pattern, "tolerance": int(tolerance)})
+        hit = res.get("match")
+        if not hit:
+            return None
+        return VisualMatch(
+            x_px=float(hit["x_px"]),
+            y_px=float(hit["y_px"]),
+            x_pt=float(hit["x_pt"]),
+            y_pt=float(hit["y_pt"]),
+            confidence=1.0,
+        )
+
+    @staticmethod
+    def pick(x_px: int, y_px: int) -> dict:
+        return get_client().post_json("/vision/color", {"x_px": int(x_px), "y_px": int(y_px)}).get("color", {})

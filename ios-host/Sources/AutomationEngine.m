@@ -1,5 +1,6 @@
 #import "AutomationEngine.h"
 #import <dlfcn.h>
+#import <math.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -293,6 +294,33 @@
     }
 }
 
+- (void)longPressAtPoint:(CGPoint)point
+                duration:(NSTimeInterval)duration
+              completion:(void (^)(BOOL success, NSString * _Nullable error))completion {
+    @try {
+        Class pathCls = NSClassFromString(@"XCPointerEventPath");
+        if (!pathCls) {
+            completion(NO, @"XCPointerEventPath 不可用，请先激活 Agent 模式");
+            return;
+        }
+        NSTimeInterval hold = MAX(0.2, MIN(duration, 10.0));
+        SEL initTouchSel = NSSelectorFromString(@"initForTouchAtPoint:offset:");
+        SEL liftUpSel = NSSelectorFromString(@"liftUpAtOffset:");
+        id path = [pathCls alloc];
+        if (![path respondsToSelector:initTouchSel] || ![path respondsToSelector:liftUpSel]) {
+            completion(NO, @"XCPointerEventPath selector 不兼容当前 iOS 版本");
+            return;
+        }
+        path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouchSel, point, 0.0);
+        ((void (*)(id, SEL, double))objc_msgSend)(path, liftUpSel, hold);
+
+        id record = [self buildEventRecordWithPath:path];
+        [self dispatchEventRecord:record completion:completion];
+    } @catch (NSException *exception) {
+        completion(NO, exception.reason ?: @"longPress 异常");
+    }
+}
+
 - (void)swipeFromPoint:(CGPoint)start
                toPoint:(CGPoint)end
               duration:(NSTimeInterval)duration
@@ -314,7 +342,14 @@
             return;
         }
         path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouchSel, start, 0.0);
-        ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(path, moveSel, end, clamped);
+        // 多段缓动插值，模拟真人加减速滑动曲线
+        const int steps = 8;
+        for (int i = 1; i <= steps; i++) {
+            double t = (double)i / (double)steps;
+            double eased = t < 0.5 ? (2.0 * t * t) : (1.0 - pow(-2.0 * t + 2.0, 2.0) / 2.0);
+            CGPoint pt = CGPointMake(start.x + (end.x - start.x) * eased, start.y + (end.y - start.y) * eased);
+            ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(path, moveSel, pt, clamped * t);
+        }
         ((void (*)(id, SEL, double))objc_msgSend)(path, liftUpSel, clamped + 0.03);
 
         id record = [self buildEventRecordWithPath:path];
@@ -506,6 +541,34 @@
         }
         return nil;
     }
+}
+
+- (nullable NSDictionary<NSString *, id> *)hitTestAtPoint:(CGPoint)point
+                                                    error:(NSError * _Nullable * _Nullable)error {
+    NSArray<NSDictionary<NSString *, id> *> *allNodes = [self findNodesWithQuery:@{@"visible": @YES} error:error];
+    if (!allNodes) return nil;
+
+    NSDictionary<NSString *, id> *best = nil;
+    CGFloat bestArea = CGFLOAT_MAX;
+
+    for (NSDictionary<NSString *, id> *node in allNodes) {
+        NSDictionary *f = node[@"frame"];
+        if (![f isKindOfClass:[NSDictionary class]]) continue;
+        CGRect rect = CGRectMake(
+            [f[@"x"] doubleValue],
+            [f[@"y"] doubleValue],
+            [f[@"width"] doubleValue],
+            [f[@"height"] doubleValue]
+        );
+        if (CGRectContainsPoint(rect, point)) {
+            CGFloat area = rect.size.width * rect.size.height;
+            if (area > 0 && area <= bestArea) {
+                bestArea = area;
+                best = node;
+            }
+        }
+    }
+    return best ?: @{};
 }
 
 @end
