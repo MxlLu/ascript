@@ -602,7 +602,37 @@
 
 #pragma mark - Multi-Path Accessibility Tree (AXClient -> DaemonSession -> XCUIApplication)
 
+- (NSString *)elementTypeNameForCode:(NSInteger)code {
+    switch (code) {
+        case 1: return @"XCUIElementTypeOther";
+        case 2: return @"XCUIElementTypeApplication";
+        case 3: return @"XCUIElementTypeGroup";
+        case 4: return @"XCUIElementTypeWindow";
+        case 7: return @"XCUIElementTypeAlert";
+        case 9: return @"XCUIElementTypeButton";
+        case 20: return @"XCUIElementTypeNavigationBar";
+        case 21: return @"XCUIElementTypeTabBar";
+        case 23: return @"XCUIElementTypeToolbar";
+        case 25: return @"XCUIElementTypeTable";
+        case 32: return @"XCUIElementTypeCollectionView";
+        case 40: return @"XCUIElementTypeSwitch";
+        case 42: return @"XCUIElementTypeLink";
+        case 43: return @"XCUIElementTypeImage";
+        case 44: return @"XCUIElementTypeIcon";
+        case 45: return @"XCUIElementTypeSearchField";
+        case 46: return @"XCUIElementTypeScrollView";
+        case 48: return @"XCUIElementTypeStaticText";
+        case 49: return @"XCUIElementTypeTextField";
+        case 50: return @"XCUIElementTypeSecureTextField";
+        case 52: return @"XCUIElementTypeTextView";
+        case 62: return @"XCUIElementTypeCell";
+        case 75: return @"XCUIElementTypeWebView";
+        default: return [NSString stringWithFormat:@"XCUIElementType(%ld)", (long)code];
+    }
+}
+
 - (void)collectSnapshotsFromNode:(id)snapshot
+                     parentIndex:(NSInteger)parentIndex
                            query:(NSDictionary<NSString *, id> *)query
                          results:(NSMutableArray<NSDictionary<NSString *, id> *> *)results {
     if (!snapshot) return;
@@ -611,6 +641,8 @@
     NSString *identifier = @"";
     NSString *valueStr = @"";
     NSString *typeStr = @"";
+    BOOL isSelected = NO;
+    BOOL isEnabled = YES;
     CGRect frame = CGRectZero;
 
     @try {
@@ -624,7 +656,17 @@
         if (vVal && vVal != [NSNull null]) valueStr = [NSString stringWithFormat:@"%@", vVal];
 
         id vType = [snapshot valueForKey:@"elementType"];
-        if (vType) typeStr = [NSString stringWithFormat:@"%@", vType];
+        if ([vType isKindOfClass:[NSNumber class]]) {
+            typeStr = [self elementTypeNameForCode:[vType integerValue]];
+        } else if (vType) {
+            typeStr = [NSString stringWithFormat:@"%@", vType];
+        }
+
+        id vSel = [snapshot valueForKey:@"selected"];
+        if ([vSel respondsToSelector:@selector(boolValue)]) isSelected = [vSel boolValue];
+
+        id vEn = [snapshot valueForKey:@"enabled"];
+        if ([vEn respondsToSelector:@selector(boolValue)]) isEnabled = [vEn boolValue];
 
         id vFrame = [snapshot valueForKey:@"frame"];
         if ([vFrame isKindOfClass:[NSValue class]]) {
@@ -634,27 +676,39 @@
         (void)ignored;
     }
 
+    BOOL visible = (frame.size.width > 0 && frame.size.height > 0);
     BOOL matched = YES;
     NSString *qLabel = query[@"label"];
     NSString *qLabelContains = query[@"label_contains"];
+    NSString *qValue = query[@"value"];
+    NSString *qValueContains = query[@"value_contains"];
     NSString *qName = query[@"name"];
     NSString *qType = query[@"type"];
 
     if (qLabel.length > 0 && ![label isEqualToString:qLabel]) matched = NO;
     if (qLabelContains.length > 0 && [label rangeOfString:qLabelContains].location == NSNotFound) matched = NO;
+    if (qValue.length > 0 && ![valueStr isEqualToString:qValue]) matched = NO;
+    if (qValueContains.length > 0 && [valueStr rangeOfString:qValueContains].location == NSNotFound) matched = NO;
     if (qName.length > 0 && ![identifier isEqualToString:qName]) matched = NO;
     if (qType.length > 0 && ![typeStr isEqualToString:qType]) matched = NO;
-
-    BOOL visible = (frame.size.width > 0 && frame.size.height > 0);
     if (query[@"visible"] != nil && [query[@"visible"] boolValue] && !visible) matched = NO;
+    if (query[@"selected"] != nil && [query[@"selected"] boolValue] != isSelected) matched = NO;
+    if (query[@"enabled"] != nil && [query[@"enabled"] boolValue] != isEnabled) matched = NO;
 
-    if (matched) {
+    NSInteger currentIndex = (NSInteger)results.count;
+    BOOL returnFullTree = [query[@"full_tree"] boolValue];
+    if (matched || returnFullTree) {
         [results addObject:@{
+            @"index": @(currentIndex),
+            @"parent_index": @(parentIndex),
+            @"matched": @(matched),
             @"label": label,
             @"name": identifier,
             @"value": valueStr,
             @"type": typeStr,
             @"visible": @(visible),
+            @"selected": @(isSelected),
+            @"enabled": @(isEnabled),
             @"frame": @{
                 @"x": @(frame.origin.x),
                 @"y": @(frame.origin.y),
@@ -671,8 +725,9 @@
     @try {
         id children = [snapshot valueForKey:@"children"];
         if ([children isKindOfClass:[NSArray class]]) {
+            NSInteger nextParent = (matched || returnFullTree) ? currentIndex : parentIndex;
             for (id child in (NSArray *)children) {
-                [self collectSnapshotsFromNode:child query:query results:results];
+                [self collectSnapshotsFromNode:child parentIndex:nextParent query:query results:results];
             }
         }
     } @catch (NSException *ignored) {
@@ -774,7 +829,7 @@
         for (id appElem in apps) {
             id snapshot = [self fetchSnapshotForElement:appElem];
             if (snapshot) {
-                [self collectSnapshotsFromNode:snapshot query:query results:results];
+                [self collectSnapshotsFromNode:snapshot parentIndex:-1 query:query results:results];
             }
         }
 
@@ -791,7 +846,7 @@
                         NSError *snapErr = nil;
                         id snap = ((id (*)(id, SEL, NSError **))objc_msgSend)(appObj, snapSel, &snapErr);
                         if (snap) {
-                            [self collectSnapshotsFromNode:snap query:query results:results];
+                            [self collectSnapshotsFromNode:snap parentIndex:-1 query:query results:results];
                         }
                     }
                 }

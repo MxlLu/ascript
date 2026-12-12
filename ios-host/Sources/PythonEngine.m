@@ -361,10 +361,12 @@ static PyObject *PyInit__iosagent_bridge(void) {
             NSString *fileLabel = [projectDir stringByAppendingPathComponent:@"__init__.py"];
             PyDict_SetItemString(globals, "__file__", PyUnicode_FromString(fileLabel.UTF8String));
 
-            // 将当前工程目录插入 sys.path[0]
+            // 将当前工程目录同步写入 Python 的 os.environ（C setenv 在 import os 之后不会刷新 os.environ）
             NSString *prep = [NSString stringWithFormat:
                 @"import os, sys\n"
                  "pdir = %@\n"
+                 "os.environ['ASCRIPT_PROJECT_DIR'] = pdir\n"
+                 "os.environ['ASCRIPT_HOST_URL'] = 'http://127.0.0.1:8765'\n"
                  "if pdir not in sys.path: sys.path.insert(0, pdir)\n"
                  "try:\n"
                  "    os.chdir(pdir)\n"
