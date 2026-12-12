@@ -533,10 +533,20 @@ system.app_start(<span style="color:#86efac">"微信"</span>)
   // ========== 运行 CPython ==========
   async function runProject() {
     await saveCurrentFile();
-    const code = document.getElementById("codeEditor").value;
+    let targetPath = currentFile;
+    let code = document.getElementById("codeEditor").value;
+    // 若当前打开的是 HTML/JSON 等非脚本文件，自动改为运行工程入口 __init__.py（与 AScript 一致）
+    if (!targetPath.endsWith(".py") && !targetPath.endsWith(".js")) {
+      targetPath = "__init__.py";
+      const f = await api("/projects/file/read", {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ project: currentProject, path: targetPath })
+      });
+      code = f.ok ? (f.content || "") : "";
+    }
     const res = await api("/runtime/run", {
       method: "POST", headers: {"Content-Type":"application/json"},
-      body: JSON.stringify({ project: currentProject, path: currentFile, code })
+      body: JSON.stringify({ project: currentProject, path: targetPath, code })
     });
     if (!res.ok) appendLog("启动失败: " + (res.message || res.error));
     pollRuntime();

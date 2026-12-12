@@ -420,7 +420,7 @@ static PyObject *PyInit__iosagent_bridge(void) {
 }
 
 - (NSString *)pythonQuotedString:(NSString *)str {
-    NSData *data = [NSJSONSerialization dataWithJSONObject:@[str ?: @""] options:0 error:nil];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@[str ?: @""] options:NSJSONWritingWithoutEscapingSlashes error:nil];
     if (!data) return @"''";
     NSString *arr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (arr.length >= 2) {
